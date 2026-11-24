@@ -135,6 +135,9 @@ class Task
 		virtual void Run() = 0;
 		virtual void Stopped() = 0;
 		virtual void Finish() = 0;
+#ifdef SGNANO_SGX_OFFICIAL_ABI
+		virtual bool AllowCore0() const { return false; }
+#endif
 
 		POV_LONG ElapsedRealTime() const;
 		POV_LONG ElapsedCPUTime() const;

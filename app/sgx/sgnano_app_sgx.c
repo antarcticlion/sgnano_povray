@@ -296,7 +296,7 @@ bool sgnano_sgx_enter_preview(uint32_t width, uint32_t height)
     if (!sgx4 || !sgx4->set_mode || !sgx4->fb_page || !sgx4->bm_vram || !sgx4->bm_palette || !sgx4->rgb) return false;
     // 4.3 より前のファームは、モード 7 では余りのページを貸さず、貸したあとモード 2 へも戻れない（呼び手はモード 2 で描く）
     if (sgx4->abi_major < 4 || (sgx4->abi_major == 4 && sgx4->abi_minor < 3)) return false;
-    if (sgx4->set_mode(SGX_MODE_TEXT_BM8)) return false;
+    if (sgx4->set_mode(SGX_MODE_TEXT_BM8 | SGX_MODE_NO_TEXT)) return false;
     g_fb = (uint16_t *)sgx4->fb_page(0);
     g_bm = sgx4->bm_vram();
     if (!g_fb || !g_bm) { g_bm = NULL; return false; }
@@ -328,7 +328,7 @@ bool sgnano_sgx_show_fb(void)
 {
 #ifdef SGNANO_SGX_OFFICIAL_ABI
     if (!g_bm) return true;
-    if (!sgx4->set_mode || sgx4->set_mode(SGX4_STUB_MODE_TEXT_FB)) return false;
+    if (!sgx4->set_mode || sgx4->set_mode(SGX_MODE_TEXT_FB | SGX_MODE_CLOSE_PLANES)) return false;
     g_bm = NULL;
     g_fb = (uint16_t *)sgx4->fb_page(0);
     g_text_cleared = false;
@@ -383,6 +383,9 @@ const sgnano_app_platform_t *sgnano_sgx_platform(void)
 
 void sgnano_sgx_shutdown(void)
 {
+#ifdef SGNANO_SGX_OFFICIAL_ABI
+    if (sgx4 && sgx4->set_mode) sgx4->set_mode(SGX_MODE_TEXT | SGX_MODE_CLOSE_PLANES);
+#endif
     if (g_spare_n && !g_spare_heap && sgx4 && sgx4->fb_return) sgx4->fb_return();   // ヒープに渡したページはファームが終わりに返す
     for (unsigned i = 0; i < 4; i++) g_spare[i] = NULL;
     g_spare_n = 0;

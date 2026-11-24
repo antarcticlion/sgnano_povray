@@ -173,7 +173,8 @@ if(SGNANO_BUILD_SGX_POVRAY)
                 $<$<COMPILE_LANGUAGE:CXX>:-Wno-write-strings>)
     sgx_link_cxx(povray)
     # 字句の解析が数を sscanf("%lf") で読む。newlib-nano の scanf は -u _scanf_float が無いと小数を読まない（assumed_gamma 1.0 が 0 になった。2026-11-06）
-    target_link_options(povray PRIVATE -Wl,-u,_scanf_float)
+    # __cxa_get_globals(_fast) はタスク別に差し替えて Core 0 / Core 1 の同時例外を安全にする（2026-11-24）
+    target_link_options(povray PRIVATE -Wl,-u,_scanf_float -Wl,--wrap=__cxa_get_globals -Wl,--wrap=__cxa_get_globals_fast)
     # compat_sgx/boost/thread.hpp だけの試し（2026-11-06）
     sgx_add_program(threadtest NAME "thread test" STACK 32768
         SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/apps/threadtest/threadtest.cpp"

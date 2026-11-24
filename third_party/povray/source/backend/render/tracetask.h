@@ -63,6 +63,9 @@ class TraceTask : public RenderTask
 		virtual void Run();
 		virtual void Stopped();
 		virtual void Finish();
+#ifdef SGNANO_SGX_OFFICIAL_ABI
+		virtual bool AllowCore0() const { return true; }
+#endif
 	private:
 		class CooperateFunction : public Trace::CooperateFunctor
 		{

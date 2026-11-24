@@ -25,7 +25,49 @@
 #include "app/sgx/sgnano_app_sgx.h"
 
 extern "C" const sgx_api_t *sgx;
+extern "C" volatile uint8_t *sgx_sram_locks;
+extern "C" void sgx_eh_pool_preinit(void);
 extern "C" { unsigned sgx_compat_counts[4]; }
+
+// タスクごとの C++ 例外状態（__cxa_get_globals、2026-11-24 2コア対応）。
+// libstdc++.a（arm-none-eabi single-thread）の __cxa_get_globals は 1 変数共有のため、
+// Core 0 と Core 1 の同時例外（ESC 中断など）でも壊れないようタスクごとに分離する。
+// Itanium / ARM EABI の __cxa_eh_globals は { __cxa_exception *caughtExceptions; unsigned int uncaughtExceptions; }（8 B）。
+namespace {
+struct eh_glob_storage { void *caught; unsigned int uncaught; uint32_t pad[2]; };
+struct eh_glob_slot { sgx_task_t *volatile t; eh_glob_storage g; };
+static eh_glob_slot eh_glob_slots[24];
+static eh_glob_storage eh_glob_fallback;
+static abi::__cxa_eh_globals *eh_globals_for_self()
+{
+	if (!sgx || !sgx->task_self) return reinterpret_cast<abi::__cxa_eh_globals *>(&eh_glob_fallback);
+	sgx_task_t *me = sgx->task_self();
+	for (unsigned i = 0; i < 24u; i++)
+		if (eh_glob_slots[i].t == me) return reinterpret_cast<abi::__cxa_eh_globals *>(&eh_glob_slots[i].g);
+	volatile uint8_t *lk = sgx_sram_locks ? &sgx_sram_locks[2] : nullptr;
+	if (lk) {
+		unsigned spins = 0;
+		while (__atomic_exchange_n(lk, 1u, __ATOMIC_ACQUIRE) != 0u)
+			if (++spins >= 64u) { spins = 0; sgx->sleep_us(50u); }
+	}
+	eh_glob_storage *res = &eh_glob_fallback;
+	for (unsigned i = 0; i < 24u; i++) if (eh_glob_slots[i].t == me) { res = &eh_glob_slots[i].g; goto done; }
+	for (unsigned i = 0; i < 24u; i++) {
+		if (!eh_glob_slots[i].t || !sgx->task_alive(eh_glob_slots[i].t)) {
+			std::memset(&eh_glob_slots[i].g, 0, sizeof eh_glob_slots[i].g);
+			__asm volatile ("dmb" ::: "memory");
+			eh_glob_slots[i].t = me;
+			res = &eh_glob_slots[i].g;
+			break;
+		}
+	}
+done:
+	if (lk) __atomic_store_n(lk, 0u, __ATOMIC_RELEASE);
+	return reinterpret_cast<abi::__cxa_eh_globals *>(res);
+}
+}
+extern "C" abi::__cxa_eh_globals *__wrap___cxa_get_globals(void) { return eh_globals_for_self(); }
+extern "C" abi::__cxa_eh_globals *__wrap___cxa_get_globals_fast(void) { return eh_globals_for_self(); }
 static void logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void logf(const char *fmt, ...)
 {
@@ -165,7 +207,8 @@ static unsigned opt_num(const std::vector<std::string> &opts, char key, unsigned
 {
 	for (size_t i = 0; i < opts.size(); i++) {
 		const std::string &o = opts[i];
-		if (o.size() > 2 && (o[0] == '+' || o[0] == '-') && (o[1] == key || o[1] == (char)(key + 32))) return (unsigned)atoi(o.c_str() + 2);
+		if (o.size() > 2 && (o[0] == '+' || o[0] == '-') && (o[1] == key || o[1] == (char)(key + 32))
+		    && (o[2] >= '0' && o[2] <= '9')) return (unsigned)atoi(o.c_str() + 2);
 	}
 	return def;
 }
@@ -207,9 +250,9 @@ static bool parse_args(int argc, char **argv, Args &a)
 	if (argc < 2) { say("usage: povray.sgx SCENE.pov [POV-Ray options...] [-fresh] [-fbview] [-nofb]\n"); return false; }
 	a.scene = argv[1];
 	for (int i = 2; i < argc; i++) {
-		if (!strcmp(argv[i], "-fresh")) a.fresh = true;
-		else if (!strcmp(argv[i], "-nofb")) a.nofb = true;
-		else if (!strcmp(argv[i], "-fbview")) a.fbview = true;
+		if (!strcmp(argv[i], "-fresh") || !strcmp(argv[i], "--fresh")) a.fresh = true;
+		else if (!strcmp(argv[i], "-nofb") || !strcmp(argv[i], "--nofb")) a.nofb = true;
+		else if (!strcmp(argv[i], "-fbview") || !strcmp(argv[i], "--fbview")) a.fbview = true;
 		else a.opts.push_back(argv[i]);
 	}
 	a.W = opt_num(a.opts, 'W', 640);
@@ -259,9 +302,24 @@ static bool open_screen_and_app(const Args &a, const std::string &ckp, const std
 	return true;
 }
 
+static unsigned opt_wt(const std::vector<std::string> &opts, unsigned def)
+{
+	for (size_t i = 0; i < opts.size(); i++) {
+		const std::string &o = opts[i];
+		if (o.size() > 3 && (o[0] == '+' || o[0] == '-') &&
+		    (o[1] == 'W' || o[1] == 'w') && (o[2] == 'T' || o[2] == 't')) {
+			const int v = atoi(o.c_str() + 3);
+			if (v >= 1 && v <= 4) return (unsigned)v;
+		}
+	}
+	return def;
+}
+
 static void make_options(vfeRenderOptions &ro, const Args &a, const std::string &dir, uint32_t start)
 {
-	ro.SetThreadCount(1);
+	const bool has_c0 = sgx->size >= offsetof(sgx_api_t, task_create_core0) + sizeof sgx->task_create_core0 && sgx->task_create_core0;
+	const unsigned wt = opt_wt(a.opts, has_c0 ? 2u : 1u);
+	ro.SetThreadCount((int)wt);
 	ro.AddCommand("+I" + a.scene);
 	ro.AddCommand("+D");          // 表示（SgxDisplay）
 	ro.AddCommand("-F");          // POV-Ray のファイル出力は使わない（sgnano_app が PNG を書く）
@@ -269,13 +327,14 @@ static void make_options(vfeRenderOptions &ro, const Args &a, const std::string 
 	ro.AddCommand("-A");          // 行ごとの再開と合わせる（host と同じ）
 	ro.AddCommand("+BS4");
 	ro.AddCommand("-P");
-	ro.AddCommand("+WT1");        // 描画のスレッドは 1 本（SGX は core1 だけで走るので増やしても速くならず、スタック 128KB ずつ PSRAM を食う。引数で上書きできる）
 	char b[32];
+	snprintf(b, sizeof b, "+WT%u", wt); ro.AddCommand(b);   // ABI 5.19 では既定 2 スレッド（Core 1 + Core 0）。+WT1 で 1 コア比較可
 	snprintf(b, sizeof b, "+W%u", a.W); ro.AddCommand(b);
 	snprintf(b, sizeof b, "+H%u", a.H); ro.AddCommand(b);
 	if (start) { snprintf(b, sizeof b, "+SR%u", (unsigned)start + 1u); ro.AddCommand(b); }   // POV-Ray の行は 1 から
 	for (size_t i = 0; i < a.opts.size(); i++) ro.AddCommand(a.opts[i]);
 	ro.AddLibraryPath(ASCIItoUCS2String(dir.c_str()));
+	logf("[pov] render threads: %u (%s)\n", wt, (wt >= 2u && has_c0) ? "Core 1 + Core 0" : "Core 1 only");
 }
 
 // 5 秒ごとの様子（ログだけ）
@@ -335,6 +394,7 @@ static void shutdown_session(vfeSgxSession *session)
 extern "C" int sgx_main(const sgx_api_t *api, int argc, char **argv)
 {
 	(void)api;
+	sgx_eh_pool_preinit();
 	sgx_heap_trace_min = 0;
 	Args a;
 	if (!parse_args(argc, argv, a)) return 2;

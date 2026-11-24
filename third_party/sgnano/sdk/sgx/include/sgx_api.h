@@ -19,7 +19,15 @@
 #include "sgx_overlay.h"                       // オーバーレイの型（ABI 4.1。SDK の部品 sgx_overlay.c と同じもの）
 
 #define SGX_ABI_MAJOR 5
-#define SGX_ABI_MINOR 11                         // 5.11（2026-11-16）: run_context（ファイラー / シェル / パイプ / 子）と progress_box（ファイラーの上の進み具合の窓）
+#define SGX_ABI_MINOR 19                         // 5.19（2026-11-24）: task_create_core0 / core_id（Core 0 サブタスク起動・コア識別、sgx_task_info_t.core）
+                                                 // 5.18（2026-11-24）: fb_release / fb_acquire（モード 2 FB の動的解放・再確保）
+                                                 // 5.17（2026-11-24）: core_stat（Core 0/1 の余裕度・稼働率・描画統計）
+                                                 // 5.16（2026-11-22）: progress_box の印 SGX_PB_PREPARING（バーの上に「準備中...」をブリンクで。表は 5.15 と同じ）
+                                                 // 5.15（2026-11-20）: set_mode の印 SGX_MODE_LR_ONE_BG（ローレゾ面を BG 1 面で開く。表は 5.14 と同じ）
+                                                 // 5.14（2026-11-20）: set_mode の印 SGX_MODE_CLOSE_PLANES（使わない面を返す。表は 5.13 と同じ）
+                                                 // 5.13（2026-11-20）: pad_ex（記述子の生のボタンと layout）
+                                                 // 5.12（2026-11-17）: 圧縮と書庫 arc_*（gzip / bzip2 / xz / LZMA / ZIP / 7z / tar）
+                                                 // 5.11（2026-11-16）: run_context（ファイラー / シェル / パイプ / 子）と progress_box（ファイラーの上の進み具合の窓）
                                                  // 5.10（2026-11-15）: 表計算のマクロ macro_run（mruby / MicroPython / SG BASIC の Sheet からセルを読み書き）
                                                  // 5.9                          // 5.9（2026-11-15）: IME（ime_key / ime_on / ime_composing / ime_draw / ime_state / ime_cancel）、キー SGX_KEY_IME・MENU・GUI_L / R
                                                  // 5.8（2026-11-15）: set_mode の印 SGX_MODE_NO_LR（表は 5.7 と同じ）
@@ -103,6 +111,7 @@ typedef struct {
 
 struct sgx_macro_sheet;                           // 5.10 の表計算のマクロ（下で定義）
 struct sgx_progress;                              // 5.11 の progress_box（定義は表の後ろ）
+struct sgx_arc_entry; struct sgx_arc_cb;          // 5.12 の圧縮と書庫（定義は表の後ろ）
 typedef struct sgx_api sgx_api_t;
 typedef int (*sgx_entry_t)(const sgx_api_t *api, int argc, char **argv);
 
@@ -140,6 +149,14 @@ enum {
                                                  // 足さないとき、借りずに開く形は 32KB・16 本以上。テキスト面のあるモード 3〜6 で VGM を鳴らすなら足す）
 #define SGX_MODE_NO_LR 0x1000                    // set_mode に足す（5.8、2026-11-15）: モード 3〜5 でもローレゾ面を開かない（テキスト + FB だけ。
                                                  // ローレゾ面の 50〜60KB の SRAM をテキスト面などに回す。SGCALC）
+#define SGX_MODE_CLOSE_PLANES 0x2000             // set_mode に足す（5.14、2026-11-20）: 替えたあと、新しいモードで使わない面（ローレゾ面・モード 7 の
+                                                 // ビットマップ）を閉じて SRAM を返す（無ければプログラムの終わりまで開いたまま）。また開くと中身は消えている
+#define SGX_MODE_LR_ONE_BG 0x4000                // set_mode に足す（5.15、2026-11-20）: ローレゾ面を BG 1 面（BG0 だけ）で開く。マップの 8KB の SRAM が空く
+                                                 // （cpubench: ローレゾ面とテキスト面を出したまま倍精度の配列 82KB を SRAM に取るため）
+#define SGX_MODE_FREQ_31K 0x00000u               // set_mode に足す（5.17、2026-11-24）: 31kHz（既定）
+#define SGX_MODE_FREQ_24K 0x10000u               // set_mode に足す（5.17、2026-11-24）: 24kHz（PC-98 基準、640x400 / 320x200 x2）
+#define SGX_MODE_FREQ_15K 0x20000u               // set_mode に足す（5.17、2026-11-24）: 15kHz（RGB モニタ向け、水平 15.75kHz）
+#define SGX_MODE_FREQ_MASK 0x30000u
 #define SGX_MODE_TEXT_SMALL 0x400                // set_mode に足す（4.12）: モード 7 のテキスト面を 25 行・グリフ 19 行にする。
                                                  // 約 24KB の SRAM が空き、64KB のビットマップを SRAM に置ける（mplay）。
                                                  // 4.12 より前のファームはこのビットを無視する（30 行のまま）
@@ -190,6 +207,15 @@ typedef struct {
     uint32_t pair_us[2];
 } sgx_video_info_t;
 typedef struct {
+    uint32_t idle_pct_x10;                        // 直近 1 秒の Core 0 余裕度（% x 10、例 703 = 70.3%）
+    uint32_t busy_pct_x10;                        // 直近 1 秒の Core 0 稼働率（% x 10、例 275 = 27.5%）
+    uint32_t idle_us;                             // 直近 1 秒の Core 0 アイドル待機時間（µs）
+    uint32_t busy_us;                             // 直近 1 秒の Core 0 描画処理時間（µs）
+    uint32_t pair_max_us[2];                      // Core 0 / Core 1 の最長ペア描画時間（µs）
+    uint32_t pairs[2];                            // Core 0 / Core 1 の直近 1 秒の描画ペア数
+    uint32_t min_ready;                           // 直近 1 秒の最小先読み完了ライン数
+} sgx_core_stat_t;
+typedef struct {
     uint32_t uptime_s, mem_free, mem_largest;    // 起動からの秒・SRAM のアリーナの空きの合計と最大の塊
     uint32_t usb_devices, hubs, pads, usb_reinit, usb_wedged;
     bool     kbd, mouse;
@@ -229,6 +255,10 @@ typedef struct { bool connected, ready, proximity, tip, button1, button2; uint8_
 #define SGX_PAD_AXES 6
 typedef struct { bool connected; uint16_t vid, pid; uint8_t hat, buttons_n, axes_mask; uint32_t buttons; int16_t axis[SGX_PAD_AXES]; } sgx_pad_t;
 // hat: 0 = 上・時計回り・8 以上 = 中立。buttons: F310 の D モードの並び（bit0 X・1 A・2 B・3 Y・4 LB・5 RB・6 LT・7 RT・8 BACK・9 START）。axis は -127〜127
+// 5.13: pad_ex の形。buttons は DS3 / Switch Pro も F310 の並びに正規化。buttons_raw は記述子の生のビット（DS3 は生の 16 ビット）。
+// layout: 0 = 汎用 HID（記述子の順）、1 = F310、2 = DS3、3 = Switch Pro
+typedef struct { sgx_pad_t base; uint32_t buttons_raw; uint8_t layout; } sgx_pad_ex_t;
+enum { SGX_PAD_LAYOUT_GENERIC = 0, SGX_PAD_LAYOUT_F310, SGX_PAD_LAYOUT_DS3, SGX_PAD_LAYOUT_SWITCH };
 
 // ---- 音 ----
 enum { SGX_WAVE_SINE = 0, SGX_WAVE_TRIANGLE, SGX_WAVE_SAW, SGX_WAVE_SQUARE, SGX_WAVE_PULSE25, SGX_WAVE_ORGAN, SGX_WAVE_NOISE };   // src/audio/audio.h と同じ
@@ -242,6 +272,8 @@ enum {                                            // 誤り（src/ruby/rbfs.h �
     SGX_ENOTSUP, SGX_EINVAL, SGX_ENOMEM, SGX_ENODEV,
     SGX_EBUSY,                                    // 4.0: 使っている（取り出し中のブロックがある・キャッシュがすべて取り出し中）
     SGX_EMACRO,                                   // 5.10: マクロの構文・実行の誤り（文は macro_run の err）
+    SGX_EDATA,                                    // 5.12: 圧縮されたものが壊れている（CRC の不一致など）
+    SGX_ECANCELED,                                // 5.12: 止めた（stop_requested・tick が false）
 };
 #define SGX_ATTR_RO   0x01u
 #define SGX_ATTR_HID  0x02u
@@ -316,7 +348,8 @@ typedef struct {
     uint8_t  current;                     // 1 = いま走っている
     uint8_t  suspended;                   // 1 = 止められている
     uint8_t  qmi;                         // QMI（フラッシュ・PSRAM）の印
-    uint16_t reserved;
+    uint8_t  core;                        // 5.19: 実行コア番号（0 = Core 0 サブタスク、1 = Core 1 RTOS タスク）
+    uint8_t  reserved;
     uint32_t stack_size, stack_unused;    // スタックの大きさ・使っていない量
     uint32_t run_us, switches;            // 走った時間の合計（µs）・走り出した回数
 } sgx_task_info_t;
@@ -537,7 +570,7 @@ struct sgx_api {
 
     // ==== タスクとプログラム（協調）====
     // タスク: 同じプログラムの中で並んで走る。優先度は 0（ふつう、入口と同じ）〜 20（低い）。スタックは PSRAM（sram なら SRAM、取れなければ PSRAM）
-    sgx_task_t *(*task_create)(void (*fn)(void *arg), void *arg, uint32_t stack_bytes, unsigned prio, bool sram_stack, const char *name);
+    sgx_task_t *(*task_create)(void (*fn)(void *arg), void *arg, uint32_t stack_bytes, unsigned prio, bool sram_stack, const char *name);   // stack_bytes は 1KB 以上（小さければ 1KB。2026-11-20 から。以前は 2KB）
     bool     (*task_alive)(sgx_task_t *t);
     int      (*task_join)(sgx_task_t *t, uint32_t timeout_us);   // 終わるまで待つ（0 = 終わった、-1 = 時間切れ）
     void     (*task_exit)(void);                  // このタスクを終える（入口のタスクなら、プログラムが終わる）
@@ -955,7 +988,69 @@ struct sgx_api {
     // 進み具合の窓をテキスト面の真ん中に描く（ファイラーの WAV 書き出しと同じ形・表示の言語）。NULL なら窓の所を空白にする。
     // POPUP のとき以外でも描ける（端末の写しの上に描く）。毎回全体を描くので、0.2〜1 秒に 1 度でよい
     void     (*progress_box)(const struct sgx_progress *p);
+    // ---- 5.12（2026-11-17）: 圧縮と書庫（docs/sgx_abi.md §5.30）----
+    // 作業場は PSRAM（ファームが取る。プログラムのヒープは使わない）。どれも終わるまで戻らない。stop_requested で止まる（-SGX_ECANCELED）。
+    // 返り値は 0 か -SGX_E*（壊れている = -SGX_EDATA、作業場が足りない = -SGX_ENOMEM、扱わない形・方式 = -SGX_ENOTSUP）。
+    // fmt は SGX_ARC_*、level は 0〜9（9 がよく縮む。作業場に入らなければファームが下げる）。
+    // arc_mem: メモリどうし（op = SGX_ARC_COMPRESS / SGX_ARC_DECOMPRESS）。dst に入らなければ -SGX_EINVAL
+    int      (*arc_mem)(unsigned op, unsigned fmt, int level, const void *src, uint32_t n, void *dst, uint32_t cap, uint32_t *out_n);
+    // arc_file: 1 つのファイルを圧縮・伸張する（.gz .bz2 .xz .lzma）。伸張で fmt = SGX_ARC_AUTO なら頭と名前から決める
+    int      (*arc_file)(unsigned op, unsigned fmt, int level, const char *in, const char *out, const struct sgx_arc_cb *cb);
+    // arc_list: 書庫（ZIP・7z・tar・.tar.gz など、と 1 つだけの圧縮）の項目を max 個まで ents に。全部の数を *total に
+    int      (*arc_list)(const char *archive, struct sgx_arc_entry *ents, unsigned max, unsigned *total);
+    // arc_extract: dest のフォルダへ展開する（フォルダは作る、同じ名前は置き換える）。only = NULL で全部、名前ならその項目（フォルダなら下も）。
+    // flags: SGX_ARC_X_FLAT = フォルダを作らず名前だけで置く。*files に書いたファイルの数（NULL 可）
+    int      (*arc_extract)(const char *archive, const char *dest, const char *only, unsigned flags, const struct sgx_arc_cb *cb, unsigned *files);
+    // arc_create: 書庫を作る。kind = SGX_ARC_ZIP / SGX_ARC_7Z / SGX_ARC_TAR。method: ZIP は STORE / DEFLATE / BZIP2 / LZMA、
+    // tar は重ねる圧縮（STORE = .tar、GZIP、BZIP2、XZ、LZMA）、7z は見ない（LZMA）。kind = SGX_ARC_AUTO なら書庫の名前から決める。
+    // paths はファイルかフォルダ（フォルダは中身ごと）。書庫の中の名前は、それぞれの最後の名前から下。*items に入れた項目の数（NULL 可）
+    int      (*arc_create)(const char *archive, unsigned kind, unsigned method, int level, const char *const *paths, unsigned n,
+                           const struct sgx_arc_cb *cb, unsigned *items);
+    const char *(*arc_why)(void);                 // 直前の誤りの理由（英語。NULL = 無い）
+    // ---- 5.13（2026-11-20）: パッドの記述子の生情報（docs/sgx_abi.md §5.31）----
+    // pad と同じ内容に、buttons_raw（記述子の生のボタン）と layout（SGX_PAD_LAYOUT_*）を足したもの。
+    // 汎用 HID は buttons = buttons_raw（記述子の宣言順）。DS3 / Switch Pro は buttons だけ F310 の並びに正規化する。
+    bool     (*pad_ex)(int i, sgx_pad_ex_t *o);
+    // 5.13: パッドの振動（いまは DS3 だけ）。weak 0/1、strong 0..255。対応していなければ false
+    bool     (*pad_rumble)(int i, uint8_t weak, uint8_t strong);
+    // ---- 5.17（2026-11-24）: コア稼働率・描画統計（docs/sgx_abi.md §5.32）----
+    // Core 0 の描画アイドル余裕度（WFE スリープ時間）、稼働率、ペア描画時間、先読みライン余裕度などを返す
+    void     (*core_stat)(sgx_core_stat_t *out);
+    // ---- 5.18（2026-11-24）: モード2 フレームバッファの動的解放・再確保 ----
+    // fb_release: FB を使わない画面モード（0/1/5/6/7）のとき、確保されている FB（最大 2.4MB）を
+    // PSRAM アリーナへ解放する。成功（既に解放済み含む）なら 0、使用中・借用中なら -SGX_EBUSY。
+    // fb_acquire: 解放された FB を再確保する（pages = 0 で既定の最大 4 ページ）。成功なら確保ページ数、失敗なら -SGX_ENOMEM。
+    int      (*fb_release)(void);
+    int      (*fb_acquire)(unsigned pages);
+    // ---- 5.19（2026-11-24）: Core 0 サブタスク起動・コア識別 ----
+    // task_create_core0: Core 1 から起動したプログラムの子タスクを Core 0 の描画空き時間で走らせる。
+    //   描画・音声が常に最優先で、描画要求が来ると自動的に退避して描画後に再開する。
+    //   task_alive / task_join / task_exit / task_self / stop_requested / yield / sleep_us / us / ms /
+    //   sem_give / program_id / vsnprintf / double 演算（DCP）が使用可能。
+    //   ファイル・端末・画面モード・動的メモリ確保・mutex/queue/sem_take は Core 1 側で行うこと。
+    // core_id: いま実行中のコア番号（0 = Core 0、1 = Core 1）を返す。
+    sgx_task_t *(*task_create_core0)(void (*fn)(void *arg), void *arg, uint32_t stack_bytes, bool sram_stack, const char *name);
+    unsigned (*core_id)(void);
+    void     (*core_stat_sub)(uint32_t *sub_pct_x10, uint32_t *sub_us);   // Core 0 サブタスク稼働率（% x 10）・実行時間（µs）
 };
+
+// ---- 圧縮と書庫（5.12）----
+enum { SGX_ARC_STORE = 0, SGX_ARC_DEFLATE, SGX_ARC_ZLIB, SGX_ARC_GZIP, SGX_ARC_BZIP2, SGX_ARC_LZMA, SGX_ARC_XZ,
+       SGX_ARC_ZIP = 100, SGX_ARC_7Z, SGX_ARC_TAR, SGX_ARC_AUTO = 0xFFu };
+enum { SGX_ARC_COMPRESS = 0, SGX_ARC_DECOMPRESS = 1 };
+#define SGX_ARC_X_FLAT 1u
+typedef struct sgx_arc_entry {
+    char     name[260];                           // UTF-8、区切りは '/'（入らなければ切る。truncated = 1）
+    uint64_t size, csize;                         // 伸張後・書庫の中（分からなければ 0）
+    uint32_t mtime, crc;                          // UTC の秒・CRC32（0 = 無い）
+    uint16_t method;                              // ZIP の方式の番号など
+    uint8_t  attr;                                // SGX_ATTR_*
+    uint8_t  is_dir, truncated;
+} sgx_arc_entry_t;
+typedef struct sgx_arc_cb {                        // 進み具合（呼び手のタスクから呼ぶ）。false を返すと止める（-SGX_ECANCELED）
+    bool (*tick)(void *user, uint64_t in_bytes, uint64_t out_bytes, const char *name);
+    void *user;
+} sgx_arc_cb_t;
 
 // ---- run_context（5.11）の値 ----
 enum { SGX_RUN_FILER = 0, SGX_RUN_SHELL = 1, SGX_RUN_PIPE = 2, SGX_RUN_CHILD = 3, SGX_RUN_POPUP = 4 };
@@ -964,6 +1059,7 @@ enum { SGX_RUN_FILER = 0, SGX_RUN_SHELL = 1, SGX_RUN_PIPE = 2, SGX_RUN_CHILD = 3
 #define SGX_PB_FAILED   0x02u                    // 誤りで終わった（error に理由）
 #define SGX_PB_CANCELED 0x04u                    // 止めた
 #define SGX_PB_STOPPING 0x08u                    // 止めている途中
+#define SGX_PB_PREPARING 0x10u                   // 5.16: 始める前の準備中（バーの上に「準　備　中　．．．」をブリンクで。長く待つ前に描いておく）
 typedef struct sgx_progress {
     const char *title;                            // 1 行目（プログラムの名前と何をしているか。例 "wav2mp3: SC0111.vgz"）
     const char *file;                             // 2 行目（出力のファイル。NULL 可）

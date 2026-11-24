@@ -102,7 +102,19 @@ POV_LONG Task::ConsumedCPUTime() const
 void Task::Start(const boost::function0<void>& completion)
 {
 	if((done == false) && (taskThread == NULL))
+	{
+#ifdef SGNANO_SGX_OFFICIAL_ABI
+		if (AllowCore0())
+		{
+			boost::thread::attributes attr;
+			attr.set_stack_size(POV_THREAD_STACK_SIZE);
+			attr.set_prefer_core0(true);
+			taskThread = new boost::thread(attr, boost::bind(&Task::TaskThread, this, completion));
+			return;
+		}
+#endif
 		taskThread = NewBoostThread(boost::bind(&Task::TaskThread, this, completion), POV_THREAD_STACK_SIZE);
+	}
 }
 
 void Task::RequestStop()
@@ -147,6 +159,7 @@ POV_LONG Task::ElapsedCPUTime() const
 void Task::TaskThread(const boost::function0<void>& completion)
 {
 	int result;
+	SET_THREAD_LOCAL_PTR(taskDataPtr, taskData);
 
 	if((result = POVMS_OpenContext(&povmsContext)) != kNoErr)
 	{
